@@ -1,6 +1,11 @@
 
+import "dotenv/config";
+
 import { Worker } from "bullmq";
-import fs from "fs/promises";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
 import redis from "../config/redis.js";
@@ -10,25 +15,42 @@ import { chunkText, chunkPages } from "../utils/chunkText.js";
 import { extractPdfPages } from "../services/pdf-extraction.service.js";
 import { generateDocumentEmbeddings } from "../services/document-embedding.service.js";
 
-// Measure how long each processing stage takes.
+import {
+  downloadObjectToFile,
+} from "../services/storage.service.js";
+
+// ==========================================
+// TIMING HELPER
+// ==========================================
+
 const measureTime = async (label, callback) => {
   const start = performance.now();
 
   try {
     return await callback();
   } finally {
-    const seconds = (performance.now() - start) / 1000;
+    const duration = (
+      (performance.now() - start) / 1000
+    ).toFixed(2);
 
-    console.log(
-      `[TIMING] ${label}: ${seconds.toFixed(2)} seconds`
-    );
+    console.log(`[TIMING] ${label}: ${duration} seconds`);
   }
 };
 
-// Update BullMQ job progress.
-const updateProgress = async (job, stage, completed, total) => {
+// ==========================================
+// PROGRESS HELPER
+// ==========================================
+
+const updateProgress = async (
+  job,
+  stage,
+  completed,
+  total
+) => {
   const percentage =
-    total > 0 ? Math.round((completed / total) * 100) : 0;
+    total > 0
+      ? Math.round((completed / total) * 100)
+      : 0;
 
   await job.updateProgress({
     stage,
@@ -42,76 +64,195 @@ const updateProgress = async (job, stage, completed, total) => {
   );
 };
 
+// ==========================================
+// DOCUMENT PROCESSING WORKER
+// ==========================================
+
 const documentWorker = new Worker(
   "document-processing",
+
   async (job) => {
-    const { documentId, filePath, fileType } = job.data;
-
-    if (!documentId || !filePath || !fileType) {
-      throw new Error("Invalid document job payload");
-    }
-
-    console.log("\n==================================");
-    console.log(`[WORKER] Processing document: ${documentId}`);
-    console.log(`[WORKER] File type: ${fileType}`);
-    console.log("==================================\n");
-
     const totalStart = performance.now();
 
+    const {
+      documentId,
+      userId,
+      fileType,
+    } = job.data;
+
+    console.log("\n==================================");
+    console.log(`[WORKER] Processing job: ${job.id}`);
+    console.log("[WORKER DEBUG] Job data:", job.data);
+    console.log("==================================");
+
+    if (!documentId || !fileType) {
+      throw new Error(
+        "Invalid job payload: documentId or fileType missing"
+      );
+    }
+
+    let temporaryPath;
+
     try {
-      await prisma.document.update({
-        where: { id: documentId },
-        data: { status: "PROCESSING" },
+      // ==========================================
+      // 1. FETCH DOCUMENT FROM DATABASE
+      // ==========================================
+
+      const document = await prisma.document.findUnique({
+        where: {
+          id: documentId,
+        },
+        select: {
+          id: true,
+          userId: true,
+          storagePath: true,
+          status: true,
+          fileType: true,
+        },
       });
+
+      console.log(
+        "[WORKER DEBUG] Database document:",
+        document
+      );
+
+      if (!document) {
+        throw new Error(
+          `Document not found in database: ${documentId}`
+        );
+      }
+
+      if (userId && document.userId !== userId) {
+        throw new Error(
+          "Document user ID does not match job user ID"
+        );
+      }
+
+      if (!document.storagePath) {
+        throw new Error(
+          `Document ${documentId} has an empty storagePath`
+        );
+      }
+
+      if (document.fileType !== fileType) {
+        throw new Error(
+          `File type mismatch: database=${document.fileType}, job=${fileType}`
+        );
+      }
+
+      // ==========================================
+      // 2. CREATE TEMPORARY FILE PATH
+      // ==========================================
+
+      const extension = path.extname(document.storagePath);
+
+      temporaryPath = path.join(
+        os.tmpdir(),
+        `documind-${randomUUID()}${extension}`
+      );
+
+      // ==========================================
+      // 3. UPDATE DOCUMENT STATUS
+      // ==========================================
+
+      await prisma.document.update({
+        where: {
+          id: documentId,
+        },
+        data: {
+          status: "PROCESSING",
+        },
+      });
+
+      // ==========================================
+      // 4. DOWNLOAD FILE FROM S3
+      // ==========================================
+
+      console.log("[WORKER] Downloading document from S3...");
+      console.log("[WORKER DEBUG] Storage key:", document.storagePath);
+
+      await measureTime("S3 download", () =>
+        downloadObjectToFile(
+          document.storagePath,
+          temporaryPath
+        )
+      );
+
+      console.log("[WORKER] S3 download successful");
+
+      // ==========================================
+      // 5. EXTRACT AND CHUNK DOCUMENT
+      // ==========================================
 
       let chunks = [];
 
-      // STEP 1: Extract PDF or TXT content.
       if (fileType === "PDF") {
+        console.log("[WORKER] Extracting PDF pages...");
+
         const pages = await measureTime(
-          "PDF extraction + OCR",
+          "PDF extraction",
           () =>
-            extractPdfPages(filePath, async (progress) => {
-              await updateProgress(
-                job,
-                progress.stage,
-                progress.completed,
-                progress.total
-              );
-            })
+            extractPdfPages(
+              temporaryPath,
+              async (progress) => {
+                await updateProgress(
+                  job,
+                  progress.stage,
+                  progress.completed,
+                  progress.total
+                );
+              }
+            )
         );
 
-        console.log(`[WORKER] Extracted pages: ${pages.length}`);
-
-        // STEP 2: Chunk PDF pages.
-        chunks = await measureTime("PDF chunking", async () =>
-          chunkPages(pages, 1000, 150)
+        console.log(
+          `[WORKER] Extracted ${pages.length} PDF pages`
         );
+
+        chunks = await measureTime(
+          "PDF chunking",
+          async () => chunkPages(pages, 1000, 150)
+        );
+
       } else if (fileType === "TXT") {
+        console.log("[WORKER] Reading TXT file...");
+
         const extractedText = await measureTime(
           "TXT extraction",
-          () => fs.readFile(filePath, "utf-8")
+          () => fs.readFile(temporaryPath, "utf-8")
         );
 
-        chunks = await measureTime("TXT chunking", async () =>
-          chunkText(extractedText, 1000, 150).map((chunk) => ({
-            ...chunk,
-            pageNumber: null,
-          }))
+        chunks = await measureTime(
+          "TXT chunking",
+          async () =>
+            chunkText(extractedText, 1000, 150).map(
+              (chunk) => ({
+                ...chunk,
+                pageNumber: null,
+              })
+            )
         );
+
       } else {
         throw new Error(
-          `Extraction for ${fileType} is not implemented yet`
+          `Processing for ${fileType} is not implemented`
         );
       }
 
-      if (!chunks.length) {
-        throw new Error("No chunks generated from document");
+      if (!chunks || chunks.length === 0) {
+        throw new Error(
+          "No chunks generated from document"
+        );
       }
 
-      console.log(`[WORKER] Generated chunks: ${chunks.length}`);
+      console.log(
+        `[WORKER] Generated ${chunks.length} chunks`
+      );
 
-      // STEP 3: Prepare database records.
+      // ==========================================
+      // 6. SAVE CHUNKS IN POSTGRESQL
+      // ==========================================
+
       const chunkRecords = chunks.map((chunk) => ({
         documentId,
         chunkIndex: chunk.chunkIndex,
@@ -121,22 +262,32 @@ const documentWorker = new Worker(
         endOffset: chunk.endOffset,
       }));
 
-      // STEP 4: Save chunks in PostgreSQL.
-      await measureTime("Database chunk insertion", () =>
-        prisma.$transaction(async (tx) => {
-          await tx.documentChunk.deleteMany({
-            where: { documentId },
-          });
+      await measureTime(
+        "Database chunk insertion",
+        () =>
+          prisma.$transaction(async (tx) => {
+            await tx.documentChunk.deleteMany({
+              where: {
+                documentId,
+              },
+            });
 
-          await tx.documentChunk.createMany({
-            data: chunkRecords,
-          });
-        })
+            await tx.documentChunk.createMany({
+              data: chunkRecords,
+            });
+          })
       );
 
-      // STEP 5: Generate and store Jina embeddings.
+      console.log("[WORKER] Chunks saved successfully");
+
+      // ==========================================
+      // 7. GENERATE EMBEDDINGS
+      // ==========================================
+
+      console.log("[WORKER] Generating embeddings...");
+
       const embeddedCount = await measureTime(
-        "Embedding generation + database updates",
+        "Embedding generation",
         () =>
           generateDocumentEmbeddings(
             documentId,
@@ -151,43 +302,55 @@ const documentWorker = new Worker(
           )
       );
 
-      console.log(`[WORKER] Newly embedded chunks: ${embeddedCount}`);
-
-      // STEP 6: Verify embeddings in PostgreSQL.
-      const verification = await measureTime(
-        "Embedding verification",
-        () =>
-          prisma.$queryRaw`
-            SELECT
-              COUNT(*) AS total_chunks,
-              COUNT("embedding") AS embedded_chunks,
-              COUNT("pageNumber") AS chunks_with_page_number
-            FROM "DocumentChunk"
-            WHERE "documentId" = ${documentId}
-          `
+      console.log(
+        `[WORKER] Embedded chunks: ${embeddedCount}`
       );
 
-      const totalChunks = Number(verification[0].total_chunks);
+      // ==========================================
+      // 8. VERIFY EMBEDDINGS
+      // ==========================================
+
+      const verification = await prisma.$queryRaw`
+        SELECT
+          COUNT(*) AS total_chunks,
+          COUNT("embedding") AS embedded_chunks
+        FROM "DocumentChunk"
+        WHERE "documentId" = ${documentId}
+      `;
+
+      const totalChunks = Number(
+        verification[0].total_chunks
+      );
+
       const totalEmbeddings = Number(
         verification[0].embedded_chunks
       );
-      const chunksWithPageNumbers = Number(
-        verification[0].chunks_with_page_number
-      );
+
+      console.log("[WORKER] Verification:", {
+        totalChunks,
+        totalEmbeddings,
+      });
 
       if (
         totalChunks === 0 ||
         totalChunks !== totalEmbeddings
       ) {
         throw new Error(
-          `Embedding verification failed. Chunks: ${totalChunks}, Embeddings: ${totalEmbeddings}`
+          "Embedding verification failed"
         );
       }
 
-      // STEP 7: Mark document as completed.
+      // ==========================================
+      // 9. MARK DOCUMENT COMPLETED
+      // ==========================================
+
       await prisma.document.update({
-        where: { id: documentId },
-        data: { status: "COMPLETED" },
+        where: {
+          id: documentId,
+        },
+        data: {
+          status: "COMPLETED",
+        },
       });
 
       await updateProgress(
@@ -197,20 +360,17 @@ const documentWorker = new Worker(
         totalChunks
       );
 
-      const totalSeconds =
-        (performance.now() - totalStart) / 1000;
+      const totalSeconds = (
+        (performance.now() - totalStart) / 1000
+      ).toFixed(2);
 
-      console.log("\n==================================");
-      console.log("[WORKER] DOCUMENT PROCESSED SUCCESSFULLY");
-      console.log(`[WORKER] Total chunks: ${totalChunks}`);
-      console.log(`[WORKER] Embedded chunks: ${totalEmbeddings}`);
-      console.log(
-        `[WORKER] Chunks with page numbers: ${chunksWithPageNumbers}`
-      );
-      console.log(
-        `[TIMING] TOTAL PROCESSING TIME: ${totalSeconds.toFixed(2)} seconds`
-      );
-      console.log("==================================\n");
+      console.log("==================================");
+      console.log("[WORKER] DOCUMENT COMPLETED");
+      console.log("[WORKER] Document ID:", documentId);
+      console.log("[WORKER] Total chunks:", totalChunks);
+      console.log("[WORKER] Total embeddings:", totalEmbeddings);
+      console.log("[WORKER] Total time:", totalSeconds, "seconds");
+      console.log("==================================");
 
       return {
         success: true,
@@ -219,42 +379,77 @@ const documentWorker = new Worker(
         totalEmbeddings,
         totalSeconds,
       };
+
     } catch (error) {
       console.error(
-        `[WORKER] Processing failed for ${documentId}:`,
-        error
+        `[WORKER] Job ${job.id} failed:`,
+        error.message
       );
 
-      const maximumAttempts = Number(job.opts.attempts || 1);
+      console.error(error.stack);
+
+      const maximumAttempts = Number(
+        job.opts.attempts || 1
+      );
+
       const isFinalAttempt =
         job.attemptsMade + 1 >= maximumAttempts;
 
-      if (isFinalAttempt) {
-        await prisma.document.update({
-          where: { id: documentId },
-          data: { status: "FAILED" },
+      if (isFinalAttempt && documentId) {
+        await prisma.document.updateMany({
+          where: {
+            id: documentId,
+            status: {
+              not: "COMPLETED",
+            },
+          },
+          data: {
+            status: "FAILED",
+          },
+        }).catch((dbError) => {
+          console.error(
+            "[WORKER] Status update failed:",
+            dbError.message
+          );
         });
-
-        console.error(
-          `[WORKER] Document marked FAILED: ${documentId}`
-        );
-      } else {
-        console.log(
-          `[WORKER] Attempt ${job.attemptsMade + 1} failed. BullMQ will retry.`
-        );
       }
 
       throw error;
+
+    } finally {
+      // ==========================================
+      // 10. CLEAN TEMPORARY FILE
+      // ==========================================
+
+      if (temporaryPath) {
+        await fs.unlink(temporaryPath).catch((error) => {
+          if (error.code !== "ENOENT") {
+            console.error(
+              "[WORKER] Temporary file cleanup failed:",
+              error.message
+            );
+          }
+        });
+      }
     }
   },
+
   {
     connection: redis,
-    concurrency: 2,
+
+    // Reduced for Render free instance (512 MB RAM)
+    concurrency: 1,
   }
 );
 
+// ==========================================
+// WORKER EVENTS
+// ==========================================
+
 documentWorker.on("completed", (job) => {
-  console.log(`[WORKER] Job ${job.id} completed`);
+  console.log(
+    `[WORKER] Job ${job.id} completed successfully`
+  );
 });
 
 documentWorker.on("failed", (job, error) => {

@@ -6,12 +6,17 @@ import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
 
-import prisma from "./config/prisma.js";
+// Start BullMQ document worker in the same Node.js process
+import "./workers/document.worker.js";
 
+// Routes
 import authRoutes from "./routes/auth.routes.js";
 import documentRoutes from "./routes/document.routes.js";
 import searchRoutes from "./routes/search.routes.js";
 import askRoutes from "./routes/ask.routes.js";
+
+// Database
+import prisma from "./config/prisma.js";
 
 const app = express();
 
@@ -19,11 +24,13 @@ app.set("trust proxy", 1);
 
 app.use(helmet());
 
+const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:5173")
+  .split(",")
+  .map((origin) => origin.trim());
+
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL
-      ? process.env.FRONTEND_URL.split(",").map((url) => url.trim())
-      : "http://localhost:5173",
+    origin: allowedOrigins,
     credentials: true,
   })
 );
@@ -31,7 +38,13 @@ app.use(
 app.use(express.json({ limit: "1mb" }));
 app.use(morgan("combined"));
 
-// Health check
+// API routes
+app.use("/api/auth", authRoutes);
+app.use("/api/documents", documentRoutes);
+app.use("/api/search", searchRoutes);
+app.use("/api/ask", askRoutes);
+
+// API health check
 app.get("/api/health", (req, res) => {
   res.status(200).json({
     success: true,
@@ -59,12 +72,6 @@ app.get("/api/health/db", async (req, res) => {
   }
 });
 
-// API routes
-app.use("/api/auth", authRoutes);
-app.use("/api/documents", documentRoutes);
-app.use("/api/search", searchRoutes);
-app.use("/api/ask", askRoutes);
-
 // 404 handler
 app.use((req, res) => {
   res.status(404).json({
@@ -73,9 +80,13 @@ app.use((req, res) => {
   });
 });
 
-// Global error handler - must be last
+// Global error handler
 app.use((error, req, res, next) => {
   console.error(error);
+
+  if (res.headersSent) {
+    return next(error);
+  }
 
   res.status(error.statusCode || 500).json({
     success: false,
@@ -90,12 +101,12 @@ const server = app.listen(PORT, "0.0.0.0", () => {
 });
 
 // Graceful shutdown
-let shuttingDown = false;
+let isShuttingDown = false;
 
 async function shutdown(signal) {
-  if (shuttingDown) return;
+  if (isShuttingDown) return;
 
-  shuttingDown = true;
+  isShuttingDown = true;
   console.log(`${signal} received. Shutting down...`);
 
   server.close(async () => {
@@ -110,7 +121,7 @@ async function shutdown(signal) {
   });
 
   setTimeout(() => {
-    console.error("Forced shutdown after timeout");
+    console.error("Forced shutdown");
     process.exit(1);
   }, 10000).unref();
 }

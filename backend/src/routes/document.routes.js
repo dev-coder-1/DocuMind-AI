@@ -1,29 +1,25 @@
 
 import { Router } from "express";
-import { access } from "fs/promises";
-
+import { pipeline } from "node:stream/promises";
 
 import prisma from "../config/prisma.js";
 
 import { authenticate } from "../middleware/auth.middleware.js";
 import { upload } from "../middleware/upload.middleware.js";
 
-import { uploadDocument } from "../services/document.service.js";
-import { deleteUserDocument } from "../services/document.service.js";
+import {
+  uploadDocument,
+  deleteUserDocument,
+} from "../services/document.service.js";
+
+import { getObjectStream } from "../services/storage.service.js";
 
 const router = Router();
-
-// ==========================================
-// GET ALL DOCUMENTS FOR LOGGED-IN USER
-// GET /api/documents
-// ==========================================
 
 router.get("/", authenticate, async (req, res, next) => {
   try {
     const documents = await prisma.document.findMany({
-      where: {
-        userId: req.user.id,
-      },
+      where: { userId: req.user.id },
       select: {
         id: true,
         name: true,
@@ -33,9 +29,7 @@ router.get("/", authenticate, async (req, res, next) => {
         createdAt: true,
         updatedAt: true,
       },
-      orderBy: {
-        createdAt: "desc",
-      },
+      orderBy: { createdAt: "desc" },
     });
 
     return res.status(200).json({
@@ -48,22 +42,14 @@ router.get("/", authenticate, async (req, res, next) => {
   }
 });
 
-// ==========================================
-// GET PDF FILE
-// GET /api/documents/:id/file
-// ==========================================
-
 router.get("/:id/file", authenticate, async (req, res, next) => {
   try {
-    const { id } = req.params;
-
     const document = await prisma.document.findFirst({
       where: {
-        id,
+        id: req.params.id,
         userId: req.user.id,
       },
       select: {
-        id: true,
         name: true,
         fileType: true,
         storagePath: true,
@@ -84,36 +70,24 @@ router.get("/:id/file", authenticate, async (req, res, next) => {
       });
     }
 
-    await access(document.storagePath);
+    const object = await getObjectStream(document.storagePath);
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
-      `inline; filename="${encodeURIComponent(document.name)}"`
+      `inline; filename*=UTF-8''${encodeURIComponent(document.name)}`
     );
     res.setHeader("Cache-Control", "private, no-store");
 
-    return res.sendFile(document.storagePath, (error) => {
-      if (error && !res.headersSent) {
-        next(error);
-      }
-    });
+    await pipeline(object.Body, res);
   } catch (error) {
-    if (error.code === "ENOENT") {
-      return res.status(404).json({
-        success: false,
-        message: "PDF file is missing from server storage",
-      });
+    if (!res.headersSent) {
+      next(error);
+    } else {
+      res.destroy(error);
     }
-
-    next(error);
   }
 });
-
-// ==========================================
-// UPLOAD DOCUMENT
-// POST /api/documents/upload
-// ==========================================
 
 router.post(
   "/upload",
@@ -121,10 +95,7 @@ router.post(
   upload.single("document"),
   async (req, res, next) => {
     try {
-      const document = await uploadDocument(
-        req.file,
-        req.user.id
-      );
+      const document = await uploadDocument(req.file, req.user.id);
 
       return res.status(202).json({
         success: true,
@@ -152,10 +123,6 @@ router.post(
     }
   }
 );
-
-// ==========================================
-// DEFAULT EXPORT
-// ==========================================
 
 router.delete("/:id", authenticate, async (req, res, next) => {
   try {
