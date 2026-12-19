@@ -1,0 +1,121 @@
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentType {
+  PDF
+  TXT
+  CSV
+}
+
+enum DocumentStatus {
+  UPLOADED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+model User {
+  id            String         @id @default(uuid())
+  email         String         @unique
+  passwordHash  String
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  documents     Document[]
+  conversations Conversation[]
+}
+
+model Document {
+  id          String         @id @default(uuid())
+  userId      String
+  name        String
+  fileType    DocumentType
+  fileSize    Int
+  storagePath String
+  fileHash    String?        @db.VarChar(64)
+  status      DocumentStatus @default(UPLOADED)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chunks      DocumentChunk[]
+
+  @@unique([userId, fileHash])
+  @@index([userId])
+  @@index([status])
+}
+
+model DocumentChunk {
+  id          String   @id @default(uuid())
+  documentId  String
+  chunkIndex  Int
+  content     String   @db.Text
+  pageNumber  Int?
+  rowStart    Int?
+  rowEnd      Int?
+  startOffset Int?
+  endOffset   Int?
+
+  // PostgreSQL pgvector embedding (1024 dimensions)
+  embedding   Unsupported("vector(1024)")?
+
+  createdAt   DateTime @default(now())
+
+  document    Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  citations   MessageCitation[]
+
+  @@unique([documentId, chunkIndex])
+  @@index([documentId])
+}
+
+model Conversation {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  Message[]
+
+  @@index([userId])
+}
+
+model Message {
+  id             String      @id @default(uuid())
+  conversationId String
+  role           MessageRole
+  content        String      @db.Text
+  createdAt      DateTime    @default(now())
+
+  conversation   Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  citations      MessageCitation[]
+
+  @@index([conversationId, createdAt])
+}
+
+model MessageCitation {
+  id              String   @id @default(uuid())
+  messageId       String
+  documentChunkId String
+  createdAt       DateTime @default(now())
+
+  message         Message       @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  documentChunk   DocumentChunk @relation(fields: [documentChunkId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, documentChunkId])
+  @@index([documentChunkId])
+}
